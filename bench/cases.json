@@ -1,0 +1,22 @@
+[
+  {"text": "Could you please search the web for the latest news about AI agents this week", "keep": ["search", "web", "news", "ai", "agents", "week"]},
+  {"text": "I would like you to summarize the attached quarterly report in five bullet points", "keep": ["summarize", "quarterly", "report", "five", "bullet"]},
+  {"text": "Please make sure that you do not include any personal information in the output", "keep": ["not", "personal", "information", "output"]},
+  {"text": "It would be great if you could translate this paragraph into Burmese and keep the tone formal", "keep": ["translate", "paragraph", "burmese", "tone", "formal"]},
+  {"text": "Basically, you should just read the CSV file and then calculate the average price for each region", "keep": ["read", "csv", "calculate", "average", "price", "region"]},
+  {"text": "Can you write a Python function that validates email addresses using a regular expression", "keep": ["write", "python", "function", "validates", "email", "regular", "expression"]},
+  {"text": "In order to answer the question, you will need to look at the documentation for version 2.3 of the API", "keep": ["answer", "question", "documentation", "2.3", "api"]},
+  {"text": "Never execute shell commands that delete files without asking the user first", "keep": ["never", "execute", "shell", "delete", "files", "user"]},
+  {"text": "Kindly review the pull request and let me know if there are any security issues", "keep": ["review", "pull", "request", "security", "issues"]},
+  {"text": "The output should be a JSON object which contains the fields name, age and email", "keep": ["output", "json", "object", "name", "age", "email"]},
+  {"text": "I need you to really carefully compare the three pricing plans and recommend the cheapest one", "keep": ["compare", "three", "pricing", "plans", "recommend", "cheapest"]},
+  {"text": "Would you mind generating a short marketing email for our new coffee shop in Bangkok", "keep": ["marketing", "email", "coffee", "shop", "bangkok"]},
+  {"text": "Due to the fact that the dataset is large, you should process it in batches of 1000 rows", "keep": ["dataset", "large", "process", "batches", "1000", "rows"]},
+  {"text": "Make sure to cite at least two sources for every claim that you make in the answer", "keep": ["cite", "two", "sources", "claim", "answer"]},
+  {"text": "You are a helpful assistant that answers questions about the company's refund policy", "keep": ["assistant", "answers", "questions", "refund", "policy"]},
+  {"text": "Extract all of the dates and amounts from the invoice and return them as a table", "keep": ["extract", "dates", "amounts", "invoice", "return", "table"]},
+  {"text": "If the user asks about pricing, then you should redirect them to the sales team", "keep": ["user", "pricing", "redirect", "sales", "team"]},
+  {"text": "Do not use more than 200 words when you are writing the summary of the meeting", "keep": ["not", "200", "words", "summary", "meeting"]},
+  {"text": "Thanks! Now could you also go ahead and fix the failing unit tests in the auth module", "keep": ["fix", "failing", "unit", "tests", "auth", "module"]},
+  {"text": "Search for flights from Yangon to Bangkok on December 20 that cost less than 150 dollars", "keep": ["flights", "yangon", "bangkok", "december", "20", "less", "150", "dollars"]}
+]

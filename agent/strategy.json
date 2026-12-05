@@ -1,0 +1,20 @@
+{
+  "generation": 0,
+  "temperature": 0.4,
+  "focus_weights": {
+    "python/src/baresexp/grammar/default-rules.json": 5,
+    "python/src/baresexp/minimizer.py": 3,
+    "python/src/baresexp/builder.py": 2,
+    "python/src/baresexp/grammar/reducer.py": 2,
+    "python/src/baresexp/compiler.py": 1,
+    "python/src/baresexp/parser.py": 1,
+    "python/src/baresexp/validator.py": 1,
+    "python/README.md": 1
+  },
+  "goals": [
+    "Raise the compression benchmark score: fewer tokens for the same instruction.",
+    "Never drop meaning-carrying words (nouns, verbs, numbers, names, negations).",
+    "Fix bugs you can see, e.g. leftover filler words in reduced output.",
+    "Keep Python and TypeScript behaviour in sync."
+  ]
+}

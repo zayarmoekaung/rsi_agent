@@ -1,0 +1,57 @@
+{
+  "ollama_url": "http://localhost:11434",
+  "proposer_model": "qwen3.5:4b",
+  "reviewer_model": "qwen3:8b",
+  "reflector_model": "qwen3:8b",
+  "num_ctx": 16384,
+  "think": false,
+  "request_timeout_s": 900,
+
+  "target_repo": "BareSexp",
+  "work_branch": "rsi/work",
+
+  "editable_globs": [
+    "python/src/baresexp/**/*.py",
+    "python/src/baresexp/**/*.json",
+    "src/core/**/*.ts",
+    "src/core/**/*.json",
+    "python/examples/*.py",
+    "examples/*.ts",
+    "README.md",
+    "python/README.md"
+  ],
+  "new_file_globs": [
+    "python/tests/**/test_*.py",
+    "tests/**/*.test.ts"
+  ],
+  "scored_globs": [
+    "python/src/baresexp/grammar/**",
+    "python/src/baresexp/minimizer.py",
+    "python/src/baresexp/compiler.py",
+    "python/src/baresexp/builder.py",
+    "src/core/grammar/**",
+    "src/core/minimizer.ts"
+  ],
+  "mirror_files": [
+    ["python/src/baresexp/grammar/default-rules.json", "src/core/grammar/default-rules.json"]
+  ],
+
+  "gates": [
+    {"name": "pytest", "cwd": "python", "cmd": ["{python}", "-m", "pytest", "-q", "-x", "--tb=short", "tests"], "env": {"PYTHONPATH": "src"}},
+    {"name": "py-examples", "cwd": "python", "cmd": ["{python}", "examples/minimal_research_agent.py"], "env": {"PYTHONPATH": "src"}},
+    {"name": "tsc", "cwd": ".", "cmd": ["npx", "--no-install", "tsc", "--noEmit"], "skip_if_missing": "node_modules"},
+    {"name": "vitest", "cwd": ".", "cmd": ["npx", "--no-install", "vitest", "run"], "skip_if_missing": "node_modules/vitest"}
+  ],
+  "gate_timeout_s": 300,
+
+  "min_score_gain": 0.002,
+  "score_tolerance": 0.0005,
+  "use_reviewer_for_unscored": true,
+
+  "reflect_every": 8,
+  "rollback_margin": 0.05,
+  "max_file_chars": 9000,
+  "max_lessons": 12,
+  "dogfood_baresexp": true,
+  "allow_self_code_proposals": false
+}
