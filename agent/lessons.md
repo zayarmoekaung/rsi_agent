@@ -1,6 +1,4 @@
-- Ensure pytest is installed before running tests.
-- Verify the exact content of files before making edits.
-- Use empty search to create new files if needed.
-- Avoid making large changes; stick to small, safe edits.
-- Prioritize fixing visible bugs and improving compression benchmarks.
-- Keep Python and TypeScript behaviour in sync.
+- Make one small change per iteration. Big rewrites fail tests.
+- The `search` text must be copied exactly from the file, including spaces and indentation.
+- In default-rules.json each rule needs: id, priority, pattern, category, action. Escape backslashes in regex (\\b).
+- Removing words like "not", "no", "never", numbers or names changes meaning and is penalised.
