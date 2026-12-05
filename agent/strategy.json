@@ -1,15 +1,15 @@
 {
-  "generation": 0,
+  "generation": 1,
   "temperature": 0.4,
   "focus_weights": {
-    "python/src/baresexp/grammar/default-rules.json": 5,
-    "python/src/baresexp/minimizer.py": 3,
-    "python/src/baresexp/builder.py": 2,
-    "python/src/baresexp/grammar/reducer.py": 2,
-    "python/src/baresexp/compiler.py": 1,
-    "python/src/baresexp/parser.py": 1,
-    "python/src/baresexp/validator.py": 1,
-    "python/README.md": 1
+    "python/src/baresexp/grammar/default-rules.json": 5.0,
+    "python/src/baresexp/minimizer.py": 3.0,
+    "python/src/baresexp/builder.py": 2.0,
+    "python/src/baresexp/grammar/reducer.py": 2.0,
+    "python/src/baresexp/compiler.py": 1.0,
+    "python/src/baresexp/parser.py": 1.0,
+    "python/src/baresexp/validator.py": 1.0,
+    "python/README.md": 1.0
   },
   "goals": [
     "Raise the compression benchmark score: fewer tokens for the same instruction.",
