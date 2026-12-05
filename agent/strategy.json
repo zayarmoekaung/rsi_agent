@@ -1,5 +1,5 @@
 {
-  "generation": 4,
+  "generation": 5,
   "temperature": 0.3,
   "focus_weights": {
     "python/src/baresexp/grammar/default-rules.json": 10.0,
