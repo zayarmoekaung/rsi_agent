@@ -72,6 +72,10 @@ SELF_EDITABLE = [g for g in SELF_EDITABLE_GLOBS if "**" not in g]
 
 CFG: dict = {}
 
+# How much of a rejection reason the model, the reflector and the console get to see.
+# Reasons put the fix early, but the list of allowed values must still fit.
+REASON_CHARS = 300
+
 # Failure classification (A2)
 FAILURE_CLASSES = ("infra", "model_format", "gate", "score", "review")
 
@@ -120,25 +124,54 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+IS_WINDOWS = sys.platform == "win32"
+
+
+def _kill_tree(p: subprocess.Popen) -> None:
+    """Kill a process and everything it started. Killing only the direct child is not enough:
+    a grandchild (npx -> node, pytest workers) keeps the output pipes open, and reading them
+    then blocks until it exits on its own."""
+    if IS_WINDOWS:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, timeout=10)
+    else:
+        import signal
+        try:
+            os.killpg(p.pid, signal.SIGKILL)  # the child leads its own session (start_new_session)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
 def run(cmd: list[str], cwd: Path, env: dict | None = None, timeout: int = 120, check: bool = False):
-    """Run a subprocess with UTF-8 encoding and process-tree cleanup on timeout."""
+    """Run a subprocess with UTF-8 encoding and process-tree cleanup on timeout.
+
+    Returns a CompletedProcess. On timeout (or Ctrl+C) the whole tree is killed and the
+    exception is re-raised, so callers still see subprocess.TimeoutExpired.
+    """
     e = os.environ.copy()
     e["PYTHONUTF8"] = "1"
     e["PYTHONIOENCODING"] = "utf-8"
     if env:
         e.update(env)
+    group = {} if IS_WINDOWS else {"start_new_session": True}
+    p = subprocess.Popen(cmd, cwd=cwd, env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", **group)
     try:
-        p = subprocess.run(cmd, cwd=cwd, env=e, capture_output=True, text=True,
-                           errors="replace", timeout=timeout)
-    except subprocess.TimeoutExpired:
-        # Kill the whole process tree on Windows
-        if sys.platform == "win32":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
-                           capture_output=True, timeout=10)
+        out, err = p.communicate(timeout=timeout)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+        _kill_tree(p)
+        try:
+            p.communicate(timeout=10)  # reap it; the pipes close once the whole tree is gone
+        except subprocess.TimeoutExpired:
+            pass
         raise
-    if check and p.returncode != 0:
-        raise RuntimeError(f"{' '.join(cmd)} failed in {cwd}:\n{p.stdout}\n{p.stderr}")
-    return p
+    result = subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    if check and result.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed in {cwd}:\n{result.stdout}\n{result.stderr}")
+    return result
 
 
 def git(repo: Path, *args: str, check: bool = True) -> str:
@@ -157,10 +190,15 @@ def load_json(p: Path, default):
         return default
 
 
-def journal_entries(last: int | None = None) -> list[dict]:
+def journal_entries(last: int | None = None, include_dry: bool = False) -> list[dict]:
+    """Journal entries, oldest first. Entries from --dry-run are left out unless asked for:
+    a dry run is a human check, so it must not move generation stats, reflection timing,
+    focus choice or what the agent learns."""
     if not JOURNAL.exists():
         return []
     lines = [json.loads(l) for l in JOURNAL.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if not include_dry:
+        lines = [e for e in lines if not e.get("dry")]
     return lines[-last:] if last else lines
 
 
@@ -283,6 +321,11 @@ def ollama_chat(model: str, system: str, user: str, schema: dict, temperature: f
         else:
             raise
     content = resp.get("message", {}).get("content", "")
+    if resp.get("done_reason") == "length":
+        # The reply hit num_predict and is cut off mid-JSON. Say so, instead of a parse error
+        # the model can't learn from.
+        raise ValueError(f"reply was cut off at the {opts.get('num_predict', '?')}-token limit before the JSON "
+                         f"ended; keep \"thought\" to one short sentence and propose smaller edits")
     content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
     m = re.search(r"\{.*\}", content, flags=re.S)
     if not m:
@@ -322,29 +365,59 @@ def discover_world() -> dict:
     }
 
 
+def run_target_python(target: Path, code: str, *argv: str, timeout: int = 20) -> subprocess.CompletedProcess:
+    """Run Python code against the target's working-tree package (python/src on rsi/work).
+
+    Agent-written code never runs inside the harness process. `-I` keeps the environment,
+    user site and cwd out; the source dir is put first on sys.path inside the child, because
+    `-I` ignores PYTHONPATH and would otherwise import an installed copy of the package.
+    """
+    src = target / "python" / "src"
+    prelude = f"import sys; sys.path.insert(0, {str(src)!r})\n"
+    return run([sys.executable, "-I", "-c", prelude + code, *argv], cwd=target / "python", timeout=timeout)
+
+
+_WORLD_BLOCK_CODE = """\
+import json
+from baresexp import BareSexpDocument
+d = json.loads(sys.argv[1])
+doc = BareSexpDocument()
+for c in d:
+    doc = doc.context(name=c["name"], role=c["role"], domain=c["domain"])
+print(doc.compile().baresexp)
+"""
+
+_dogfood_warned: set[str] = set()
+
+
 def world_block(world: dict) -> str:
     """Render the world map. Dogfoods BareSexp itself if possible (the target's own
     current code builds the agent's context — improvements to it flow back here)."""
     s = world["self"]
     sib = "; ".join(f"{x['name']}({x['role']},{x['branch']})" for x in world["siblings"])
-    if CFG.get("dogfood_baresexp"):
-        try:
-            sys.path.insert(0, str(ROOT / CFG["target_repo"] / "python" / "src"))
-            from baresexp import BareSexpDocument  # type: ignore
-            doc = (BareSexpDocument()
-                   .context(name="self", role=f"RSI agent {s['name']} generation {s['generation']}",
-                            domain=f"iterations {s['iterations_so_far']} accepted {s['accepted_so_far']}")
-                   .context(name="world", role=f"root {world['root']}", domain=f"siblings {sib}"))
-            return doc.compile().baresexp
-        except Exception:
-            pass
-        finally:
-            for k in [k for k in sys.modules if k == "baresexp" or k.startswith("baresexp.")]:
-                del sys.modules[k]
-            if sys.path and sys.path[0].endswith(os.path.join("python", "src")):
-                sys.path.pop(0)
-    return (f"self: {s['name']} gen={s['generation']} iterations={s['iterations_so_far']} "
-            f"accepted={s['accepted_so_far']}\nroot: {world['root']}\nsiblings: {sib}")
+    plain = (f"self: {s['name']} gen={s['generation']} iterations={s['iterations_so_far']} "
+             f"accepted={s['accepted_so_far']}\nroot: {world['root']}\nsiblings: {sib}")
+    if not CFG.get("dogfood_baresexp"):
+        return plain
+    contexts = [
+        {"name": "self", "role": f"RSI agent {s['name']} generation {s['generation']}",
+         "domain": f"iterations {s['iterations_so_far']} accepted {s['accepted_so_far']}"},
+        {"name": "world", "role": f"root {world['root']}", "domain": f"siblings {sib}"},
+    ]
+    try:
+        p = run_target_python(ROOT / CFG["target_repo"], _WORLD_BLOCK_CODE, json.dumps(contexts),
+                              timeout=CFG.get("tool_timeout_s", 20))
+        out = p.stdout.strip()
+        if p.returncode == 0 and out.startswith("("):
+            return out
+        problem = ((p.stderr or p.stdout).strip().splitlines() or [f"exit code {p.returncode}"])[-1]
+    except Exception as e:  # timeout, missing interpreter, ...
+        problem = f"{type(e).__name__}: {e}"
+    # Say so, once per distinct problem: a silent fallback hid whether dogfooding still worked.
+    if problem not in _dogfood_warned:
+        _dogfood_warned.add(problem)
+        log(f"dogfood: BareSexp could not compile the world block, using plain text ({problem[:200]})")
+    return plain
 
 
 # ----------------------------------------------------------------------------- scoring + gates
@@ -396,6 +469,122 @@ EDIT_SCHEMA = {
 }
 
 
+GRAMMAR_RULES_NAME = "default-rules.json"
+# Must match RuleAction / RuleCategory in BareSexp's grammar/types.py and grammar/types.ts.
+RULE_ACTIONS = ("remove", "replace", "rewrite", "normalize")
+RULE_CATEGORIES = ("politeness", "articles", "auxiliaries", "filler", "conjunctions",
+                   "relative-clauses", "verb-form", "prepositions", "pronouns", "structure")
+
+
+def validate_grammar_rules(rel: str, text: str) -> None:
+    """Check every rule in a default-rules.json the way BareSexp's loaders will read it.
+
+    A bad rule (the model kept inventing a "protect" action) would otherwise only fail later
+    in a gate, or load and do nothing, with a much less useful message.
+    """
+    try:
+        rules = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{rel} is no longer valid JSON after the edit ({exc}); "
+                         f"to add a rule use op \"json_append\" with the rule object as replace") from None
+    if not isinstance(rules, list):
+        raise ValueError(f"{rel} must stay a JSON array of rule objects")
+    seen: set[str] = set()
+    for i, r in enumerate(rules):
+        # short on purpose: the reason is shown to the model truncated, so the fix must come early
+        where = f"rule {r.get('id', '#' + str(i + 1)) if isinstance(r, dict) else '#' + str(i + 1)}"
+        if not isinstance(r, dict):
+            raise ValueError(f"{where} must be a JSON object")
+        missing = [k for k in ("id", "priority", "pattern", "category", "action") if k not in r]
+        if missing:
+            raise ValueError(f"{where} is missing {', '.join(missing)}; every rule needs "
+                             f"id, priority, pattern, category, action")
+        if not isinstance(r["id"], str) or not r["id"]:
+            raise ValueError(f"{where}: id must be a non-empty string like \"fil-010\"")
+        if r["id"] in seen:
+            raise ValueError(f"{where}: id {r['id']} is already used; pick a new id")
+        seen.add(r["id"])
+        if not isinstance(r["priority"], int) or isinstance(r["priority"], bool):
+            raise ValueError(f"{where}: priority must be an integer, e.g. 50")
+        if r["action"] not in RULE_ACTIONS:
+            raise ValueError(f"{where}: no action \"{r['action']}\"; use {', '.join(RULE_ACTIONS[:-1])} or "
+                             f"{RULE_ACTIONS[-1]}. Rules only delete or rewrite text, none can protect a word: "
+                             f"to keep a word, narrow or disable (\"enabled\": false) the rule that removes it")
+        if r["category"] not in RULE_CATEGORIES:
+            raise ValueError(f"{where}: no category \"{r['category']}\"; use one of {', '.join(RULE_CATEGORIES)}")
+        if not isinstance(r["pattern"], str) or not r["pattern"]:
+            raise ValueError(f"{where}: pattern must be a non-empty regex string")
+        try:
+            re.compile(r["pattern"])
+        except re.error as exc:
+            raise ValueError(f"{where}: pattern is not a valid regex ({exc}); "
+                             f"in JSON write \\\\b for a word boundary") from None
+        if r["action"] == "replace" and not isinstance(r.get("replacement"), str):
+            raise ValueError(f"{where}: action \"replace\" needs a \"replacement\" string, e.g. \"and \"")
+        if "replacement" in r and r["replacement"] is not None and not isinstance(r["replacement"], str):
+            raise ValueError(f"{where}: replacement must be a string")
+        if "enabled" in r and not isinstance(r["enabled"], bool):
+            raise ValueError(f"{where}: enabled must be true or false")
+
+
+def _json_append(rel: str, text: str, replace) -> str:
+    """Append one JSON object (or a list of objects) to the top-level array in a .json file.
+
+    Small models often send `replace` as a real JSON object instead of a string, so a dict
+    or list is accepted as is; a string is parsed. Every error says what to send instead.
+    """
+    if not rel.endswith(".json"):
+        raise ValueError(f"json_append only works on .json files that hold a JSON array; "
+                         f"{rel} is not one, use op \"replace\" or \"insert_after\" with search text from {rel}")
+    if isinstance(replace, str):
+        s = replace.strip()
+        if s.startswith("```"):
+            s = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", s)
+        s = s.rstrip().rstrip(",")  # a copied array element often keeps its trailing comma
+        if not s:
+            raise ValueError(f"json_append: replace is empty; put the new rule object in replace, "
+                             f"e.g. {{\"id\": \"x-001\", \"priority\": 50, \"pattern\": \"\\\\bfoo\\\\b\", "
+                             f"\"category\": \"filler\", \"action\": \"remove\"}}")
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError as exc:
+            hint = " (use double quotes for keys and strings, not single quotes)" if "'" in s[:5] else ""
+            raise ValueError(f"json_append: replace is not valid JSON in {rel}: {exc}{hint}") from None
+    elif replace is None:
+        raise ValueError(f"json_append: replace is missing; put the new JSON object for {rel} in replace")
+    else:
+        obj = replace
+    items = obj if isinstance(obj, list) else [obj]
+    if not items or not all(isinstance(i, dict) for i in items):
+        raise ValueError(f"json_append: replace must be one JSON object like {{\"id\": ...}} "
+                         f"(or a list of objects) to add to the array in {rel}, got {type(obj).__name__}")
+    try:
+        arr = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"json_append: {rel} is not valid JSON ({exc}); use op \"replace\" instead") from None
+    if not isinstance(arr, list):
+        raise ValueError(f"json_append: {rel} holds a JSON {type(arr).__name__}, not an array; "
+                         f"use op \"replace\" with search text from {rel}")
+    norm = normalise_for_match(text)
+    lines = norm.split("\n")
+    m_indent = re.match(r"[ \t]+", lines[1]) if len(lines) > 1 else None
+    indent = m_indent.group(0) if m_indent else "  "
+    if arr:
+        # Insert as text before the closing "]" so the existing entries keep their formatting
+        # and the diff shows only the new rule.
+        close = norm.rstrip().rfind("]")
+        head = norm[:close].rstrip()
+        block = ",\n".join(
+            "\n".join(indent + ln for ln in json.dumps(i, indent=len(indent), ensure_ascii=False).split("\n"))
+            for i in items)
+        out = head + ",\n" + block + "\n" + norm[close:].rstrip() + "\n"
+    else:
+        out = json.dumps(items, indent=indent, ensure_ascii=False) + "\n"
+    if json.loads(out) != arr + items:  # never write a file that doesn't parse back to what was meant
+        raise ValueError(f"json_append: could not append to {rel} cleanly; use op \"insert_after\" instead")
+    return out.replace("\n", "\r\n") if "\r\n" in text else out
+
+
 def apply_edits(repo: Path, edits: list[dict], editable: list[str], creatable: list[str],
                 seen_files: set[str] | None = None) -> list[str]:
     """Apply search/replace edits with support for append, create, insert_after, json_append.
@@ -411,6 +600,11 @@ def apply_edits(repo: Path, edits: list[dict], editable: list[str], creatable: l
     repo_root = repo.resolve()
 
     for e in edits:
+        if not isinstance(e, dict) or not isinstance(e.get("file"), str) or not e["file"].strip():
+            raise ValueError("each edit must be an object with a \"file\" path string, "
+                             "e.g. {\"file\": \"python/src/baresexp/builder.py\", \"search\": \"...\", \"replace\": \"...\"}")
+        if e.get("search") is not None and not isinstance(e["search"], str):
+            raise ValueError(f"search must be a string copied exactly from {e['file']}")
         rel = e["file"].strip().replace("\\", "/")
         while rel.startswith("./"):
             rel = rel[2:]
@@ -444,7 +638,12 @@ def apply_edits(repo: Path, edits: list[dict], editable: list[str], creatable: l
         if op == "create" or (not exists and not e.get("search", "").strip()):
             if not match_any(rel, creatable):
                 raise ValueError(f"not allowed to create {rel}")
-            content = e["replace"]
+            content = e.get("replace", "")
+            if not isinstance(content, str):
+                if not rel.endswith(".json"):
+                    raise ValueError(f"replace must be a string with the full text of new file {rel}, "
+                                     f"got {type(content).__name__}")
+                content = json.dumps(content, indent=2, ensure_ascii=False)
             if rel.endswith(".json"):
                 content = content.rstrip("\n") + "\n"
             staged[rel] = content
@@ -461,7 +660,19 @@ def apply_edits(repo: Path, edits: list[dict], editable: list[str], creatable: l
         # Read with CRLF preservation (A8)
         text = staged.get(rel, read_keep_eol(path) if path.exists() else "")
         search = str(e.get("search", ""))
-        replacement = str(e.get("replace", ""))
+
+        if op == "json_append":
+            text = _json_append(rel, text, e.get("replace"))
+            staged[rel] = text
+            if rel not in touched:
+                touched.append(rel)
+            continue
+
+        raw_replace = e.get("replace", "")
+        if not isinstance(raw_replace, str):
+            raise ValueError(f"replace must be a string of file text for op \"{op}\" in {rel}, "
+                             f"got {type(raw_replace).__name__}; to add a JSON object to a .json array use op \"json_append\"")
+        replacement = raw_replace
 
         if op == "append":
             # A4: append to end of file
@@ -469,35 +680,6 @@ def apply_edits(repo: Path, edits: list[dict], editable: list[str], creatable: l
             if not text.endswith("\n"):
                 text += "\n"
             staged[rel] = text
-            if rel not in touched:
-                touched.append(rel)
-            continue
-
-        if op == "json_append":
-            # A4: append a JSON object to a top-level array
-            import ast as _ast
-            try:
-                obj = json.loads(replacement)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"json_append: invalid JSON: {exc}") from None
-            if not isinstance(obj, dict):
-                raise ValueError("json_append: replace must be a JSON object")
-            # Detect existing indentation (2 spaces default)
-            indent = "  "
-            m_indent = re.search(r"^(\s+)", text.split("\n")[1]) if "\n" in text else None
-            if m_indent:
-                indent = m_indent.group(1)
-            try:
-                arr = json.loads(text)
-            except json.JSONDecodeError:
-                # Try to extract just the array
-                arr_m = re.search(r"(\[[\s\S]*\])", text)
-                if arr_m:
-                    arr = json.loads(arr_m.group(1))
-                else:
-                    raise ValueError("json_append: file is not a JSON array")
-            arr.append(obj)
-            staged[rel] = json.dumps(arr, indent=indent, ensure_ascii=False) + "\n"
             if rel not in touched:
                 touched.append(rel)
             continue
@@ -559,6 +741,11 @@ def apply_edits(repo: Path, edits: list[dict], editable: list[str], creatable: l
         staged[rel] = text
         if rel not in touched:
             touched.append(rel)
+
+    # Reject invalid grammar rules before anything is written
+    for rel, text in staged.items():
+        if rel.endswith("/" + GRAMMAR_RULES_NAME) or rel == GRAMMAR_RULES_NAME:
+            validate_grammar_rules(rel, text)
 
     # Write files with CRLF preservation (A8)
     for rel, text in staged.items():
@@ -649,23 +836,20 @@ def action_try_reduce(target: Path, args: dict) -> str:
     text = args.get("text", "")
     if not text:
         return "Error: text required"
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(target / "python" / "src")
-    env["PYTHONUTF8"] = "1"
-    # Run reduce
+    # Run against the working tree on rsi/work. (It used to pass PYTHONPATH, which -I ignores,
+    # so it silently imported an installed copy of baresexp and showed stale results.)
+    timeout = CFG.get("tool_timeout_s", 20)
     try:
-        r1 = run([sys.executable, "-I", "-c",
-                  f"from baresexp import reduce_natural_language; print(reduce_natural_language({text!r}).simplified)"],
-                 cwd=target, env=env, timeout=CFG.get("tool_timeout_s", 20))
-        reduce_out = r1.stdout.strip()
+        r1 = run_target_python(target, "from baresexp import reduce_natural_language\n"
+                               "print(reduce_natural_language(sys.argv[1]).simplified)", text, timeout=timeout)
+        reduce_out = r1.stdout.strip() or f"Error: {r1.stderr.strip()[-300:]}"
     except Exception as e:
         reduce_out = f"Error: {e}"
-    # Run minimal compile
     try:
-        r2 = run([sys.executable, "-I", "-c",
-                  f"from baresexp import builder; print(builder.minimal().task('t', description={text!r}).compile(mode='minimal').baresexp)"],
-                 cwd=target, env=env, timeout=CFG.get("tool_timeout_s", 20))
-        compile_out = r2.stdout.strip()
+        r2 = run_target_python(target, "from baresexp import builder\n"
+                               "print(builder.minimal().task('t', description=sys.argv[1]).compile(mode='minimal').baresexp)",
+                               text, timeout=timeout)
+        compile_out = r2.stdout.strip() or f"Error: {r2.stderr.strip()[-300:]}"
     except Exception as e:
         compile_out = f"Error: {e}"
     return truncate_obs(f"reduce:\n{reduce_out}\n\ncompile:\n{compile_out}")
@@ -921,6 +1105,32 @@ def action_request_package(args: dict) -> str:
         return f"Requested {name}; a human must approve."
 
 
+# Placeholders agent/prompts/propose.md must keep; the reflector's prompt edits are refused
+# without them, and the action loop falls back to its built-in context if one is missing.
+PROMPT_PLACEHOLDERS = ("WORLD", "LESSONS", "BENCH", "FOCUS", "FILE")
+
+
+def proposer_context(world_block: str, goals: str, lessons: str, recent: str, bench: str,
+                     focus: str, file_content: str, editable: str) -> str:
+    """The context half of the proposer's prompt, from the agent's own agent/prompts/propose.md.
+
+    This is what the reflector edits with prompt_edit, so its edits must reach the proposer.
+    The action protocol after it stays in the harness, where the agent can't break it.
+    """
+    values = {"WORLD": world_block, "GOALS": goals, "LESSONS": lessons, "RECENT": recent,
+              "BENCH": bench, "FOCUS": focus, "FILE": file_content, "EDITABLE": editable}
+    try:
+        template = (AGENT_DIR / "prompts" / "propose.md").read_text(encoding="utf-8")
+    except OSError:
+        template = ""
+    if template and all("{{" + k + "}}" in template for k in PROMPT_PLACEHOLDERS):
+        # one pass, so text inside a value (e.g. a file containing "{{FILE}}") is never re-filled
+        return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: str(values.get(m.group(1), m.group(0))), template)
+    return (f"{world_block}\n\nGOALS\n{goals}\n\nLESSONS YOU LEARNED\n{lessons}\n\n"
+            f"YOUR RECENT ATTEMPTS\n{recent}\n\nCURRENT BENCHMARK\n{bench}\n\n"
+            f"FOCUS FILE: {focus}\n```\n{file_content}\n```\n\nEDITABLE: {editable}")
+
+
 def build_action_prompt(world_block: str, goals: str, lessons: str, recent: str,
                         bench: str, focus: str, file_content: str, editable: str,
                         actions_log: list[str], seen_files: set, tools: list[dict],
@@ -935,26 +1145,14 @@ def build_action_prompt(world_block: str, goals: str, lessons: str, recent: str,
     if skills_list:
         skills_block = "\n\nSKILLS:\n" + "\n---\n".join(skills_list)
     actions_log_str = "\n".join(actions_log[-CFG.get("max_actions_per_iteration", 6):]) if actions_log else "(none yet)"
-    return f"""{world_block}
+    context = proposer_context(world_block=world_block, goals=goals, lessons=lessons, recent=recent,
+                               bench=bench, focus=focus, file_content=file_content, editable=editable)
+    return f"""{context}
 
-GOALS
-{goals}
+HOW TO ANSWER
+Work in steps: each reply is ONE action. When you are ready, put the edits and commit_message
+described above into a propose_edit action.
 
-LESSONS YOU LEARNED
-{lessons}
-
-YOUR RECENT ATTEMPTS
-{recent}
-
-CURRENT BENCHMARK
-{bench}
-
-FOCUS FILE: {focus}
-```
-{file_content}
-```
-
-EDITABLE: {editable}
 FILES YOU'VE SEEN: {", ".join(sorted(seen_files))}{tools_block}{skills_block}
 
 ACTION LOG THIS ITERATION:
@@ -963,7 +1161,7 @@ ACTION LOG THIS ITERATION:
 PENDING PACKAGE REQUESTS:
 {pending_packages or "(none)"}
 
-Return ONE action as JSON:
+Return ONE action as JSON ("thought" is one short sentence, at most 30 words):
 {{"thought": "...", "action": "read_file|list_files|grep|try_reduce|run_tool|write_tool|delete_tool|write_skill|delete_skill|request_package|propose_edit|give_up", "args": {{...}}}}
 
 CRITICAL: You have at most {max_actions} actions total. Use at most 2 for investigation (read_file, grep, etc.), then you MUST call propose_edit or give_up.
@@ -981,7 +1179,7 @@ Actions:
 - write_skill {{name, when, body}} — create/update a skill
 - delete_skill {{name}} — delete a skill
 - request_package {{name, version?, why}} — request a pip package
-- propose_edit {{edits, commit_message}} — end loop and propose edits. edits is a list of {{file, replace, search?, op?}}. op is one of "replace" (default), "append", "create", "insert_after", "json_append".
+- propose_edit {{edits, commit_message}} — end loop and propose edits. edits is a list of {{file, replace, search?, op?}}. op is one of "replace" (default), "append", "create", "insert_after", "json_append". replace is file text (a string), except for json_append, which only works on .json array files like default-rules.json: there replace is the new rule object, e.g. {{"file": "python/src/baresexp/grammar/default-rules.json", "op": "json_append", "replace": {{"id": "fil-010", "priority": 50, "pattern": "\\\\bbasically\\\\b", "category": "filler", "action": "remove"}}}}. To change a .py file use "replace" or "insert_after".
 - give_up {{reason}} — end iteration without proposing edits
 """
 
@@ -1090,8 +1288,20 @@ def file_view(path: Path, limit: int, keywords: list[str] | None = None, window_
     return "\n".join(result)
 
 
+# Focus files that apply default-rules.json, so the rules are shown next to them.
+RULES_USERS = ("reducer.py",)
+
+# Where each benchmark stage loses words, so the model edits the stage that lost them.
+BENCH_STAGES = {
+    "reduce": "reduce_natural_language: grammar rules in default-rules.json, applied by grammar/reducer.py",
+    "compile": "minimal-mode compile: minimize_description in minimizer.py (mirror src/core/minimizer.ts); "
+               "grammar rules are NOT used here",
+}
+
+
 def bench_summary(b: dict) -> str:
-    lines = [f"score={b.get('score')} meaning_losses={b.get('meaning_losses')} crashes={b.get('crashes')}"]
+    lines = [f"score={b.get('score')} meaning_losses={b.get('meaning_losses')} crashes={b.get('crashes')}",
+             "Stages: " + "; ".join(f"{k} = {v}" for k, v in BENCH_STAGES.items())]
     for w in b.get("worst", [])[:3]:
         lines.append(f"- input: {w['text']}")
         for k in ("reduce", "compile"):
@@ -1105,8 +1315,37 @@ def recent_summary(n: int = 6) -> str:
     for e in journal_entries(50):
         if e.get("kind") == "target":
             out.append(f"- [{'OK' if e.get('accepted') else 'FAIL'}] {e.get('focus')}: "
-                       f"{e.get('commit_message', '')[:80]} -> {e.get('reason', '')[:120]}")
-    return "\n".join(out[-n:]) or "(none yet)"
+                       f"{e.get('commit_message', '')[:80]} -> {e.get('reason', '')[:REASON_CHARS]}")
+    text = "\n".join(out[-n:]) or "(none yet)"
+    warning = repeat_warning()
+    return f"{text}\n{warning}" if warning else text
+
+
+def rejection_signature(reason: str) -> str:
+    """Group rejections that are the same mistake with different details: quoted values
+    (an invented action vs an invented category of the same rule) are blanked, and only the
+    start is kept, which names the rule or the kind of error."""
+    return re.sub(r'"[^"]*"', '""', reason)[:30]
+
+
+def repeat_warning(window: int = 8, threshold: int = 3) -> str:
+    """A loud line when the model keeps getting rejected the same way (it proposed the same
+    invalid rule 25+ times in a row once). Empty when there is no streak."""
+    es = [e for e in journal_entries(80) if e.get("kind") == "target" and e.get("failure_class") != "infra"]
+    rejected = [e for e in es[-window:] if not e.get("accepted") and e.get("reason")]
+    if not rejected:
+        return ""
+    # the most common mistake in the window, not just the latest: one odd failure in between
+    # (a cut-off reply) must not hide a streak
+    groups: dict[str, list[dict]] = {}
+    for e in rejected:
+        groups.setdefault(rejection_signature(e["reason"]), []).append(e)
+    same = max(groups.values(), key=len)
+    if len(same) < threshold:
+        return ""
+    return (f"WARNING: {len(same)} of your last {min(window, len(es))} attempts were rejected the same way "
+            f"(latest: {same[-1]['reason'][:REASON_CHARS]}). Do NOT propose that again. "
+            f"Choose a different change, preferably in a different file.")
 
 
 # ----------------------------------------------------------------------------- iteration
@@ -1127,13 +1366,15 @@ def iterate(target: Path, dry: bool = False, repair_turn: bool = False,
         elif b == focus:
             seen_files.add(a)
 
-    # Include grammar rules when focus is in the reduction pipeline
+    # Include grammar rules only when the focus file actually applies them. minimizer.py,
+    # builder.py and compiler.py never read the rules; showing the rules there steered the
+    # model into editing default-rules.json for losses that happen in minimal-mode compile.
     focus_base = Path(focus).name
     grammar_files = [
         "python/src/baresexp/grammar/default-rules.json",
         "src/core/grammar/default-rules.json",
     ]
-    if focus_base in ("minimizer.py", "builder.py", "compiler.py", "reducer.py"):
+    if focus_base in RULES_USERS:
         for gf in grammar_files:
             if (target / gf).exists():
                 seen_files.add(gf)
@@ -1142,7 +1383,7 @@ def iterate(target: Path, dry: bool = False, repair_turn: bool = False,
     focus_keywords = focus.replace("/", " ").replace("_", " ").replace("-", " ").split()
     file_content = file_view(target / focus, CFG["max_file_chars"], keywords=focus_keywords)
 
-    if focus_base in ("minimizer.py", "builder.py", "compiler.py", "reducer.py"):
+    if focus_base in RULES_USERS:
         gf = grammar_files[0]
         if (target / gf).exists():
             rules_text = read_keep_eol(target / gf)
@@ -1191,6 +1432,8 @@ def iterate(target: Path, dry: bool = False, repair_turn: bool = False,
 
     entry = {"kind": "target", "ts": now_iso(), "gen": strategy.get("generation", 0),
              "focus": focus, "score_before": base.get("score"), "accepted": False}
+    if dry:
+        entry["dry"] = True  # journal_entries() skips these
 
     actions_log = []
     action_times = []
@@ -1270,20 +1513,27 @@ def iterate(target: Path, dry: bool = False, repair_turn: bool = False,
     commit_message = prop.get("args", {}).get("commit_message", "")
     entry.update(commit_message=commit_message[:200], thought=prop.get("thought", "")[:400])
 
+    if isinstance(edits, dict):
+        edits = [edits]
     if not edits:
         entry.update(reason="no edits proposed", failure_class="model_format")
         append_journal(entry)
         return entry
 
     # Apply edits
-    created = [e["file"] for e in edits if not (target / e["file"]).exists()]
+    created = [e["file"] for e in edits if isinstance(e, dict) and isinstance(e.get("file"), str)
+               and e["file"].strip() and not (target / e["file"]).exists()]
     try:
+        if not isinstance(edits, list):
+            raise ValueError("edits must be a list of {file, replace, search?, op?} objects")
         touched = apply_edits(target, edits, CFG["editable_globs"], CFG["new_file_globs"],
                               seen_files=seen_files)
     except (ValueError, OSError, UnicodeDecodeError) as e:
         rollback(target, created)
         reason = f"edit rejected: {e}"
-        entry.update(reason=reason, failure_class=classify_failure(reason))
+        # keep what the model sent, so a rejection can be diagnosed from the journal
+        entry.update(reason=reason, failure_class=classify_failure(reason),
+                     rejected_edits=json.dumps(edits, ensure_ascii=False)[:2000])
         append_journal(entry)
         return entry
 
@@ -1416,6 +1666,24 @@ def snapshot_self(msg: str) -> str:
     return git(SELF_DIR, "rev-parse", "--short", "HEAD")
 
 
+def record_generation(gens: list[dict], entry: dict, msg: str) -> None:
+    """Append a generation entry and snapshot it, so every saved entry carries a commit.
+
+    The entry must be on disk before the snapshot (generations.json is part of the commit).
+    If the snapshot fails, the entry is removed again so no generation is left without a
+    commit, which would break a later rollback to it.
+    """
+    gens.append(entry)
+    GENS.write_text(json.dumps(gens, indent=2), encoding="utf-8")
+    try:
+        entry["commit"] = snapshot_self(msg)
+    except BaseException:
+        gens.pop()
+        GENS.write_text(json.dumps(gens, indent=2), encoding="utf-8")
+        raise
+    GENS.write_text(json.dumps(gens, indent=2), encoding="utf-8")
+
+
 def maybe_rollback_generation() -> bool:
     """If the current generation did worse than the one before it, restore the previous agent/ files."""
     gens = load_json(GENS, [])
@@ -1428,6 +1696,13 @@ def maybe_rollback_generation() -> bool:
     worse = (s_cur["rate"] + CFG["rollback_margin"] < s_prev["rate"]) and s_cur["score_gain"] <= s_prev["score_gain"]
     if not worse:
         return False
+    if not prev.get("commit"):
+        # An earlier reflect crashed mid-snapshot, so prev's exact state was never committed.
+        # Restoring a different generation instead would silently pick the wrong state.
+        log(f"generation {cur['gen']} underperformed gen {prev['gen']}, but gen {prev['gen']} has no "
+            f"snapshot commit in generations.json (an earlier reflect crashed mid-snapshot); "
+            f"cannot roll back, continuing with a normal reflect")
+        return False
     log(f"generation {cur['gen']} underperformed gen {prev['gen']} ({s_cur} vs {s_prev}); rolling back self")
     files = collect_self_files()
     git(SELF_DIR, "checkout", prev["commit"], "--", *files)
@@ -1435,10 +1710,9 @@ def maybe_rollback_generation() -> bool:
     new_gen = max(g["gen"] for g in gens) + 1
     strategy["generation"] = new_gen
     (AGENT_DIR / "strategy.json").write_text(json.dumps(strategy, indent=2), encoding="utf-8")
-    gens.append({"gen": new_gen, "parent": prev["gen"], "ts": now_iso(), "note": f"rollback of gen {cur['gen']}"})
-    GENS.write_text(json.dumps(gens, indent=2), encoding="utf-8")
-    gens[-1]["commit"] = snapshot_self(f"self: gen {new_gen} = rollback to gen {prev['gen']}")
-    GENS.write_text(json.dumps(gens, indent=2), encoding="utf-8")
+    record_generation(gens, {"gen": new_gen, "parent": prev["gen"], "ts": now_iso(),
+                             "note": f"rollback of gen {cur['gen']}"},
+                      f"self: gen {new_gen} = rollback to gen {prev['gen']}")
     return True
 
 
@@ -1462,7 +1736,7 @@ def reflect() -> None:
                 infra_count += 1
                 continue
             fail_counts[fc] = fail_counts.get(fc, 0) + 1
-            fail_reasons.append(f"[{fc}] {e.get('focus')}: {e.get('reason', '')[:160]}")
+            fail_reasons.append(f"[{fc}] {e.get('focus')}: {e.get('reason', '')[:REASON_CHARS]}")
     fail_reasons = fail_reasons[-12:]
 
     wins = [f"{e.get('focus')}: {e.get('commit_message', '')}" for e in recent if e.get("accepted")][-8:]
@@ -1573,7 +1847,7 @@ def reflect() -> None:
     if pe.get("search") and pe["search"] in prompt_now and pe.get("replace") is not None:
         new_prompt = prompt_now.replace(pe["search"], pe["replace"], 1)
         # the prompt must keep every placeholder or the agent breaks itself
-        if all("{{" + k + "}}" in new_prompt for k in ("WORLD", "LESSONS", "BENCH", "FOCUS", "FILE")):
+        if all("{{" + k + "}}" in new_prompt for k in PROMPT_PLACEHOLDERS):
             (AGENT_DIR / "prompts" / "propose.md").write_text(new_prompt, encoding="utf-8")
         else:
             log("prompt edit rejected: it removed a required placeholder")
@@ -1609,10 +1883,8 @@ def reflect() -> None:
     new_gen = (max([g["gen"] for g in gens], default=gen)) + 1
     strategy["generation"] = new_gen
     (AGENT_DIR / "strategy.json").write_text(json.dumps(strategy, indent=2), encoding="utf-8")
-    gens.append({"gen": new_gen, "parent": gen, "ts": now_iso(), "note": r.get("analysis", "")[:300]})
-    GENS.write_text(json.dumps(gens, indent=2), encoding="utf-8")
-    gens[-1]["commit"] = snapshot_self(f"self: generation {new_gen}\n\n{r.get('analysis', '')[:500]}")
-    GENS.write_text(json.dumps(gens, indent=2), encoding="utf-8")
+    record_generation(gens, {"gen": new_gen, "parent": gen, "ts": now_iso(), "note": r.get("analysis", "")[:300]},
+                      f"self: generation {new_gen}\n\n{r.get('analysis', '')[:500]}")
     append_journal({"kind": "reflect", "ts": now_iso(), "gen": new_gen, "analysis": r.get("analysis", "")[:600]})
     log(f"self-improved -> generation {new_gen}")
 
@@ -1660,11 +1932,9 @@ def reset_self(to_gen: int = 0) -> None:
     # Create a new generation entry
     gens = [g for g in gens if g["gen"] <= to_gen]
     new_gen = to_gen + 1
-    gens.append({"gen": new_gen, "parent": to_gen, "ts": now_iso(),
-                 "note": f"reset-self from gen {to_gen}"})
-    GENS.write_text(json.dumps(gens, indent=2), encoding="utf-8")
-    gens[-1]["commit"] = snapshot_self(f"self: gen {new_gen} = reset from gen {to_gen}")
-    GENS.write_text(json.dumps(gens, indent=2), encoding="utf-8")
+    record_generation(gens, {"gen": new_gen, "parent": to_gen, "ts": now_iso(),
+                             "note": f"reset-self from gen {to_gen}"},
+                      f"self: gen {new_gen} = reset from gen {to_gen}")
     log(f"New generation {new_gen} ready. Run the agent again.")
 
 
@@ -1800,7 +2070,7 @@ def main() -> None:
         log(f"iteration {i}/{args.iterations}")
         e = iterate(target, dry=args.dry_run)
         mark = "ACCEPTED" if e.get("accepted") else "rejected"
-        log(f"{mark} [{e.get('focus')}] {e.get('commit_message', '')[:70]} | {e.get('reason', '')[:160]}")
+        log(f"{mark} [{e.get('focus')}] {e.get('commit_message', '')[:70]} | {e.get('reason', '')[:REASON_CHARS]}")
 
         # A2: stop on infra failure
         if e.get("failure_class") == "infra":
@@ -1814,7 +2084,7 @@ def main() -> None:
                 log(f"Gate failure — allowing one repair turn...")
                 e2 = iterate(target, dry=args.dry_run, repair_turn=True, repair_output=gate_output)
                 mark2 = "ACCEPTED" if e2.get("accepted") else "rejected"
-                log(f"Repair {mark2} [{e2.get('focus')}] {e2.get('commit_message', '')[:70]} | {e2.get('reason', '')[:160]}")
+                log(f"Repair {mark2} [{e2.get('focus')}] {e2.get('commit_message', '')[:70]} | {e2.get('reason', '')[:REASON_CHARS]}")
 
         if not args.dry_run:
             n_done = sum(1 for x in journal_entries() if x.get("kind") == "target"

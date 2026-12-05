@@ -35,6 +35,14 @@ def kept(output: str, keep: list[str]) -> list[str]:
     missing = []
     for k in keep:
         k = k.lower()
+        parts = words(k)
+        if len(parts) > 1:
+            # A term that splits into several words ("2.3" -> "2", "3") is split the same way as
+            # the output, so it is kept when those words appear together, in order.
+            if f" {' '.join(parts)} " in f" {joined} ":
+                continue
+            missing.append(k)
+            continue
         if k in out or k in joined:
             continue
         # accept simple stems (validates -> validat, flights -> flight)
