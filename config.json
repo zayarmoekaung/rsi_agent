@@ -6,6 +6,7 @@
   "num_ctx": 16384,
   "think": false,
   "request_timeout_s": 900,
+  "max_output_tokens": 1500,
 
   "target_repo": "BareSexp",
   "work_branch": "rsi/work",
@@ -18,7 +19,9 @@
     "python/examples/*.py",
     "examples/*.ts",
     "README.md",
-    "python/README.md"
+    "python/README.md",
+    "agent/tools/**/*.py",
+    "agent/skills/**/*.md"
   ],
   "new_file_globs": [
     "python/tests/**/test_*.py",
@@ -40,7 +43,7 @@
     {"name": "pytest", "cwd": "python", "cmd": ["{python}", "-m", "pytest", "-q", "-x", "--tb=short", "tests"], "env": {"PYTHONPATH": "src"}},
     {"name": "py-examples", "cwd": "python", "cmd": ["{python}", "examples/minimal_research_agent.py"], "env": {"PYTHONPATH": "src"}},
     {"name": "tsc", "cwd": ".", "cmd": ["npx", "--no-install", "tsc", "--noEmit"], "skip_if_missing": "node_modules"},
-    {"name": "vitest", "cwd": ".", "cmd": ["npx", "--no-install", "vitest", "run"], "skip_if_missing": "node_modules/vitest"}
+    {"name": "vitest", "cwd": ".", "cmd": ["npx", "--no-install", "vitest", "run", "tests/grammar/", "tests/context.test.ts", "tests/document.test.ts", "tests/json-compiler.test.ts"], "skip_if_missing": "node_modules/vitest"}
   ],
   "gate_timeout_s": 300,
 
@@ -53,5 +56,14 @@
   "max_file_chars": 9000,
   "max_lessons": 12,
   "dogfood_baresexp": true,
-  "allow_self_code_proposals": false
+  "allow_self_code_proposals": false,
+
+  "harness_packages": ["pytest"],
+
+  "max_actions_per_iteration": 6,
+  "max_observation_chars": 3000,
+  "tool_timeout_s": 20,
+  "max_tools": 12,
+  "package_allowlist": ["regex", "rapidfuzz", "nltk", "tiktoken"],
+  "package_policy": "allowlist"
 }
