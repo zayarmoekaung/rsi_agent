@@ -1,4 +1,5 @@
-- Make one small change per iteration. Big rewrites fail tests.
-- The `search` text must be copied exactly from the file, including spaces and indentation.
-- In default-rules.json each rule needs: id, priority, pattern, category, action. Escape backslashes in regex (\\b).
-- Removing words like "not", "no", "never", numbers or names changes meaning and is penalised.
+- Always verify the existence of files before attempting to edit them.
+- Ensure JSON files are properly formatted and valid before making edits.
+- Use exact file paths and avoid assuming file locations.
+- Use 'json_append' operation only when appending to JSON arrays.
+- Avoid editing files that are not in the focus list or its mirror files.
