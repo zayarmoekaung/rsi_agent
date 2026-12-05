@@ -1,5 +1,8 @@
-- Always verify the existence of files before attempting to edit them.
-- Ensure JSON files are properly formatted and valid before making edits.
-- Use exact file paths and avoid assuming file locations.
-- Use 'json_append' operation only when appending to JSON arrays.
+- Always validate JSON edits before applying them.
+- Avoid using invalid actions like 'protect' or 'keep' in JSON rules.
+- Ensure that all JSON operations are valid and follow the required format.
+- Use 'json_append' only for appending to JSON arrays.
+- Verify that all rules in default-rules.json have the required fields: id, priority, pattern, category, action.
 - Avoid editing files that are not in the focus list or its mirror files.
+- Use exact file paths and avoid assuming file locations.
+- Ensure that the proposer prompt generates valid JSON operations.

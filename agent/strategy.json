@@ -1,11 +1,11 @@
 {
-  "generation": 2,
+  "generation": 3,
   "temperature": 0.3,
   "focus_weights": {
     "python/src/baresexp/grammar/default-rules.json": 10.0,
     "python/src/baresexp/minimizer.py": 5.0,
     "python/src/baresexp/builder.py": 3.0,
-    "python/src/baresexp/grammar/reducer.py": 2,
+    "python/src/baresexp/grammar/reducer.py": 2.0,
     "python/src/baresexp/compiler.py": 1.0,
     "python/src/baresexp/parser.py": 1.0,
     "python/src/baresexp/validator.py": 1.0,
